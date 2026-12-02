@@ -186,6 +186,7 @@ class SoVBO;
 #include <Inventor/elements/SoLazyElement.h>
 
 #include <cassert>
+#include <cstring>
 
 #ifdef HAVE_CONFIG_H
 #include <config.h>
@@ -749,11 +750,17 @@ SoIndexedFaceSet::generateRetainedPrimitives(SoIRRenderAction * action)
                       actualNumIndices, sendNormals, normalCacheUsed);
 
   SoTextureCoordinateBundle textureBundle(action, FALSE, FALSE);
+  // Keep the generated-normal prototype on the native Mesh producer.
+  // Other indexed faces retain their existing eligibility rules.
+  const SbBool generatedMesh =
+    normalCacheUsed && !hasVertexProperty && this->getNodeType() != SoNode::VRML1 &&
+    this->getTypeId().getName() == SbName("SoFCIndexedFaceSet") &&
+    (normalBinding == PER_VERTEX || normalBinding == PER_VERTEX_INDEXED);
   const SbBool supported =
     materialBinding == OVERALL &&
-    !textureBundle.needCoordinates() &&
-    !normalCacheUsed && normals != NULL &&
-    (normalBinding == OVERALL || normalBinding == PER_VERTEX_INDEXED);
+    !textureBundle.needCoordinates() && normals != NULL &&
+    (generatedMesh || (!normalCacheUsed &&
+      (normalBinding == OVERALL || normalBinding == PER_VERTEX_INDEXED)));
   if (!supported) {
     if (normalCacheUsed) this->readUnlockNormalCache();
     if (hasVertexProperty) state->pop();
@@ -783,11 +790,27 @@ SoIndexedFaceSet::generateRetainedPrimitives(SoIRRenderAction * action)
     static_cast<uint64_t>(coordinates->getNodeId()));
   revision = mixIdentity(revision,
     static_cast<uint64_t>(SoNormalElement::getInstance(state)->getNodeId()));
+  if (generatedMesh) {
+    // Cache-owned pointers can be recycled after a crease or shape edit.
+    // Key the normal-generation inputs independently of those addresses.
+    std::uint32_t creaseBits = 0;
+    const float crease = SoCreaseAngleElement::get(state);
+    std::memcpy(&creaseBits, &crease, sizeof(creaseBits));
+    SoShapeHintsElement::VertexOrdering ordering;
+    SoShapeHintsElement::ShapeType shape;
+    SoShapeHintsElement::FaceType faceType;
+    SoShapeHintsElement::get(state, ordering, shape, faceType);
+    revision = mixIdentity(revision, creaseBits);
+    revision = mixIdentity(revision, static_cast<uint64_t>(ordering));
+    revision = mixIdentity(revision, static_cast<uint64_t>(shape));
+    revision = mixIdentity(revision, static_cast<uint64_t>(faceType));
+  }
   if (revision == 0) revision = 1;
 
   // Probe the frame-local source table before inspecting individual indices.
   // A hit proves that this exact source revision was validated earlier.
   if (collector->reuseRetainedTriangles(sourceId, revision)) {
+    if (normalCacheUsed) this->readUnlockNormalCache();
     if (hasVertexProperty) state->pop();
     return TRUE;
   }
@@ -801,6 +824,7 @@ SoIndexedFaceSet::generateRetainedPrimitives(SoIRRenderAction * action)
         coordinateIndices[cursor] < 0 ||
         coordinateIndices[cursor + 1] < 0 ||
         coordinateIndices[cursor + 2] < 0) {
+      if (normalCacheUsed) this->readUnlockNormalCache();
       if (hasVertexProperty) state->pop();
       return FALSE;
     }
@@ -808,6 +832,7 @@ SoIndexedFaceSet::generateRetainedPrimitives(SoIRRenderAction * action)
     ++faceCount;
     if (cursor < actualNumIndices) {
       if (coordinateIndices[cursor] >= 0) {
+        if (normalCacheUsed) this->readUnlockNormalCache();
         if (hasVertexProperty) state->pop();
         return FALSE;
       }
@@ -816,7 +841,16 @@ SoIndexedFaceSet::generateRetainedPrimitives(SoIRRenderAction * action)
   }
 
   if (collector->beginRetainedTriangles(sourceId, revision, faceCount)) {
+    if (normalCacheUsed) this->readUnlockNormalCache();
     if (hasVertexProperty) state->pop();
+    return TRUE;
+  }
+
+  if (generatedMesh) {
+    // Populate the keyed resource through the original primitive producer,
+    // preserving its generated normals and face IDs exactly.
+    this->readUnlockNormalCache();
+    this->generatePrimitives(action);
     return TRUE;
   }
 

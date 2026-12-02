@@ -413,9 +413,9 @@ SoIRRenderAction::addCommand(SoRenderCommand && command)
       resource.geometry = retained.geometry;
       resource.sourceKey = retained.geometry.cacheKey;
       resource.revision = retained.geometry.revision;
-      resource.elementRanges = retained.pick.elementRanges;
       retained.geometryHandle = this->drawlist.addGeometryResource(resource);
-      retained.pick.elementRanges.clear();
+      this->drawlist.getGeometryResource(retained.geometryHandle)->elementRanges.swap(
+        retained.pick.elementRanges);
       retained.pick.useResourceElementRanges = true;
       PRIVATE(this)->geometrySources.emplace(
         retained.geometry.cacheKey, retained.geometryHandle);
