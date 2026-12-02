@@ -635,6 +635,14 @@ SoRenderManager::SoRenderManager(void)
  */
 SoRenderManager::~SoRenderManager()
 {
+  // Destroy the layer sensors before releasing any roots. Detaching a
+  // node sensor alone does not cancel a pending notification.
+  delete PRIVATE(this)->renderLayerBackgroundSensor;
+  delete PRIVATE(this)->renderLayerForegroundSensor;
+  if (PRIVATE(this)->renderLayerBackgroundRoot)
+    PRIVATE(this)->renderLayerBackgroundRoot->unref();
+  if (PRIVATE(this)->renderLayerForegroundRoot)
+    PRIVATE(this)->renderLayerForegroundRoot->unref();
   if (PRIVATE(this)->renderBackend) {
     // A backend may outlive the context that created its GL objects.  The
     // final orchestration layer handles that lost-context case; this layer
@@ -2671,7 +2679,10 @@ SoRenderManager::setRenderLayerRoot(RenderLayer layer, SoNode * root)
 
   if (*slot == root) return;
 
-  if (*sensorSlot) (*sensorSlot)->detach();
+  if (*sensorSlot) {
+    (*sensorSlot)->detach();
+    if ((*sensorSlot)->isScheduled()) (*sensorSlot)->unschedule();
+  }
   if (*slot) (*slot)->unref();
 
   *slot = root;
