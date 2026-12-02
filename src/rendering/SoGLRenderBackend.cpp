@@ -60,6 +60,22 @@ static constexpr GLuint LINE_DISTANCE_ATTRIBUTE = 4;
 static constexpr GLuint INSTANCE_MODEL_ATTRIBUTE = 5;
 static constexpr GLuint INSTANCE_PICK_ID_ATTRIBUTE = 10;
 
+// The visibility ID survives depth-only barriers. Keep its depth in the
+// same integer color pixel, separate from the depth-test attachment.
+struct PickPixel {
+  GLuint id;
+  GLuint depthBits;
+
+  GLfloat depth() const
+  {
+    GLfloat value;
+    static_assert(sizeof(value) == sizeof(depthBits));
+    std::memcpy(&value, &depthBits, sizeof(value));
+    return value;
+  }
+};
+static_assert(sizeof(PickPixel) == 2 * sizeof(GLuint));
+
 struct InstanceRecord {
   float model[16];
   float color[4];
@@ -3217,8 +3233,8 @@ SoGLRenderBackend::ensurePickFramebuffer(const SbVec2s & size)
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-  glTexImage2D(GL_TEXTURE_2D, 0, GL_R32UI, size[0], size[1], 0,
-               GL_RED_INTEGER, GL_UNSIGNED_INT, nullptr);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RG32UI, size[0], size[1], 0,
+               GL_RG_INTEGER, GL_UNSIGNED_INT, nullptr);
   cc_glglue_glFramebufferTexture2D(this->glue, GL_FRAMEBUFFER,
                                    GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
                                    this->pickTarget.colorTexture, 0);
@@ -3855,9 +3871,9 @@ SoGLRenderBackend::updatePickBuffer(const SoDrawList & drawlist,
   glDisable(GL_SCISSOR_TEST);
   glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
   glDepthMask(GL_TRUE);
-  const GLuint zero = 0;
+  const GLuint zero[4] = {0, 0, 0, 0};
   const GLfloat clearDepth = params.clearDepth;
-  this->glue->glClearBufferuiv(GL_COLOR, 0, &zero);
+  this->glue->glClearBufferuiv(GL_COLOR, 0, zero);
   this->glue->glClearBufferfv(GL_DEPTH, 0, &clearDepth);
 
   SbMat frameView;
@@ -4045,16 +4061,13 @@ SoGLRenderBackend::pickClosest(const int x, const int y, const int radius,
   const int readWidth = right - left + 1;
   const int readHeight = top - bottom + 1;
   const size_t pixelCount = static_cast<size_t>(readWidth) * readHeight;
-  std::vector<GLuint> ids(pixelCount, 0);
-  std::vector<GLfloat> depths(pixelCount, 1.0f);
+  std::vector<PickPixel> pixels(pixelCount);
   ScopedPixelPackState packState;
   cc_glglue_glBindBuffer(this->glue, GL_PIXEL_PACK_BUFFER, 0);
   const BackendPhaseClock::time_point readbackStart = measurePhases
     ? BackendPhaseClock::now() : BackendPhaseClock::time_point();
   glReadPixels(left, bottom, readWidth, readHeight,
-               GL_RED_INTEGER, GL_UNSIGNED_INT, ids.data());
-  glReadPixels(left, bottom, readWidth, readHeight,
-               GL_DEPTH_COMPONENT, GL_FLOAT, depths.data());
+               GL_RG_INTEGER, GL_UNSIGNED_INT, pixels.data());
   if (measurePhases) {
     this->statistics.closestPick.readbackNanoseconds =
       elapsedNanoseconds(readbackStart);
@@ -4069,7 +4082,8 @@ SoGLRenderBackend::pickClosest(const int x, const int y, const int radius,
   float bestDepth = 1.0f;
   for (int row = 0; row < readHeight; ++row) {
     for (int column = 0; column < readWidth; ++column) {
-      const GLuint id = ids[static_cast<size_t>(row) * readWidth + column];
+      const PickPixel & pixel = pixels[static_cast<size_t>(row) * readWidth + column];
+      const GLuint id = pixel.id;
       if (!id) continue;
 
       const int px = left + column;
@@ -4082,7 +4096,7 @@ SoGLRenderBackend::pickClosest(const int x, const int y, const int radius,
         bestDistance = distance;
         bestPixelX = px;
         bestPixelY = py;
-        bestDepth = depths[static_cast<size_t>(row) * readWidth + column];
+        bestDepth = pixel.depth();
       }
     }
   }
@@ -4145,8 +4159,7 @@ SoGLRenderBackend::requestPickClosestAsync(const int x, const int y,
   slot.centerY = y;
   slot.active = true;
   const size_t pixelCount = static_cast<size_t>(slot.width) * slot.height;
-  const size_t planeBytes = pixelCount * sizeof(GLuint);
-  const size_t requiredBytes = planeBytes * 2;
+  const size_t requiredBytes = pixelCount * sizeof(PickPixel);
 
   ScopedPickReadbackState state(this->glue);
   ScopedPixelPackState packState;
@@ -4161,10 +4174,7 @@ SoGLRenderBackend::requestPickClosestAsync(const int x, const int y,
     slot.capacityBytes = requiredBytes;
   }
   glReadPixels(left, bottom, slot.width, slot.height,
-               GL_RED_INTEGER, GL_UNSIGNED_INT, nullptr);
-  glReadPixels(left, bottom, slot.width, slot.height,
-               GL_DEPTH_COMPONENT, GL_FLOAT,
-               reinterpret_cast<void *>(planeBytes));
+               GL_RG_INTEGER, GL_UNSIGNED_INT, nullptr);
   slot.fence = cc_glglue_glFenceSync(
     this->glue, GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
   if (!slot.fence) {
@@ -4212,8 +4222,6 @@ SoGLRenderBackend::pollPickClosestAsync(const SoAsyncPickRequest & request,
     return SoAsyncPickStatus::FAILED;
   }
 
-  const size_t pixelCount = static_cast<size_t>(slot->width) * slot->height;
-  const size_t planeBytes = pixelCount * sizeof(GLuint);
   ScopedPickReadbackState state(this->glue);
   cc_glglue_glBindBuffer(this->glue, GL_PIXEL_PACK_BUFFER, slot->buffer);
   const unsigned char * mapped = static_cast<const unsigned char *>(
@@ -4224,9 +4232,7 @@ SoGLRenderBackend::pollPickClosestAsync(const SoAsyncPickRequest & request,
     slot->active = false;
     return SoAsyncPickStatus::FAILED;
   }
-  const GLuint * ids = reinterpret_cast<const GLuint *>(mapped);
-  const GLfloat * depths = reinterpret_cast<const GLfloat *>(
-    mapped + planeBytes);
+  const PickPixel * pixels = reinterpret_cast<const PickPixel *>(mapped);
   GLuint bestId = 0;
   int bestDistance = 0;
   size_t bestOffset = 0;
@@ -4235,14 +4241,14 @@ SoGLRenderBackend::pollPickClosestAsync(const SoAsyncPickRequest & request,
   for (int row = 0; row < slot->height; ++row) {
     for (int column = 0; column < slot->width; ++column) {
       const size_t offset = static_cast<size_t>(row) * slot->width + column;
-      if (!ids[offset]) continue;
+      if (!pixels[offset].id) continue;
       const int px = slot->left + column;
       const int py = slot->bottom + row;
       const int dx = px - slot->centerX;
       const int dy = py - slot->centerY;
       const int distance = dx * dx + dy * dy;
       if (!bestId || distance < bestDistance) {
-        bestId = ids[offset];
+        bestId = pixels[offset].id;
         bestDistance = distance;
         bestOffset = offset;
         bestX = px;
@@ -4250,7 +4256,7 @@ SoGLRenderBackend::pollPickClosestAsync(const SoAsyncPickRequest & request,
       }
     }
   }
-  const float bestDepth = bestId ? depths[bestOffset] : 1.0f;
+  const float bestDepth = bestId ? pixels[bestOffset].depth() : 1.0f;
   const GLboolean unmapped = cc_glglue_glUnmapBuffer(
     this->glue, GL_PIXEL_PACK_BUFFER);
   cc_glglue_glDeleteSync(this->glue, slot->fence);
@@ -4300,22 +4306,19 @@ SoGLRenderBackend::pickVisibleRegion(const SbBox2s & region,
   const int readWidth = right - left + 1;
   const int readHeight = top - bottom + 1;
   const size_t pixelCount = static_cast<size_t>(readWidth) * readHeight;
-  std::vector<GLuint> ids(pixelCount, 0);
-  std::vector<GLfloat> depths(pixelCount, 1.0f);
+  std::vector<PickPixel> pixels(pixelCount);
   ScopedPixelPackState packState;
   cc_glglue_glBindBuffer(this->glue, GL_PIXEL_PACK_BUFFER, 0);
   glReadPixels(left, bottom, readWidth, readHeight,
-               GL_RED_INTEGER, GL_UNSIGNED_INT, ids.data());
-  glReadPixels(left, bottom, readWidth, readHeight,
-               GL_DEPTH_COMPONENT, GL_FLOAT, depths.data());
+               GL_RG_INTEGER, GL_UNSIGNED_INT, pixels.data());
 
   std::unordered_map<GLuint, SoPickResult> visible;
   for (int row = 0; row < readHeight; ++row) {
     for (int column = 0; column < readWidth; ++column) {
       const size_t offset = static_cast<size_t>(row) * readWidth + column;
-      const GLuint id = ids[offset];
+      const GLuint id = pixels[offset].id;
       if (!id || id > this->pickTarget.lookup.size()) continue;
-      const float depth = depths[offset];
+      const float depth = pixels[offset].depth();
       auto found = visible.find(id);
       if (found != visible.end() && found->second.depth <= depth) continue;
 
@@ -4419,14 +4422,11 @@ SoGLRenderBackend::pickDepthStack(const int x, const int y, const int radius,
   cc_glglue_glBindBuffer(this->glue, GL_PIXEL_PACK_BUFFER, 0);
 
   auto readLayer = [&]() {
-    std::vector<GLuint> ids(pixelCount, 0);
-    std::vector<GLfloat> depths(pixelCount, 1.0f);
+    std::vector<PickPixel> pixels(pixelCount);
     const BackendPhaseClock::time_point readbackStart = measurePhases
       ? BackendPhaseClock::now() : BackendPhaseClock::time_point();
     glReadPixels(left, bottom, readWidth, readHeight,
-                 GL_RED_INTEGER, GL_UNSIGNED_INT, ids.data());
-    glReadPixels(left, bottom, readWidth, readHeight,
-                 GL_DEPTH_COMPONENT, GL_FLOAT, depths.data());
+                 GL_RG_INTEGER, GL_UNSIGNED_INT, pixels.data());
     if (measurePhases) {
       this->statistics.depthPick.readbackNanoseconds +=
         elapsedNanoseconds(readbackStart);
@@ -4438,9 +4438,9 @@ SoGLRenderBackend::pickDepthStack(const int x, const int y, const int radius,
     for (int row = 0; row < readHeight; ++row) {
       for (int column = 0; column < readWidth; ++column) {
         const size_t offset = static_cast<size_t>(row) * readWidth + column;
-        const GLuint id = ids[offset];
+        const GLuint id = pixels[offset].id;
         if (!id || id > this->pickTarget.lookup.size()) continue;
-        const float depth = depths[offset];
+        const float depth = pixels[offset].depth();
         auto found = layerHits.find(id);
         if (found != layerHits.end() && found->second.depth <= depth) continue;
 
@@ -4496,9 +4496,9 @@ SoGLRenderBackend::pickDepthStack(const int x, const int y, const int radius,
     glDisable(GL_BLEND);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glDepthMask(GL_TRUE);
-    const GLuint zero = 0;
+    const GLuint zero[4] = {0, 0, 0, 0};
     const GLfloat clearDepth = params.clearDepth;
-    this->glue->glClearBufferuiv(GL_COLOR, 0, &zero);
+    this->glue->glClearBufferuiv(GL_COLOR, 0, zero);
     this->glue->glClearBufferfv(GL_DEPTH, 0, &clearDepth);
 
     SbMat frameView;
