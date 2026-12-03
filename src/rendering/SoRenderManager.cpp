@@ -1575,7 +1575,11 @@ SoRenderManager::renderDrawListPipeline(const SbBool clearwindow,
 
   const RenderPhaseClock::time_point submissionStart = measurePhases
     ? RenderPhaseClock::now() : RenderPhaseClock::time_point();
-  PRIVATE(this)->renderBackend->render(drawlist, plan, params);
+  const SoSelectionState & selection = drawlist.getSelectionState();
+  PRIVATE(this)->renderBackend->render(drawlist, plan, params,
+                                       selection.selected.empty() &&
+                                       selection.highlighted.empty()
+                                       ? nullptr : &selection);
   if (measurePhases) {
     phaseStatistics.backendSubmissionNanoseconds =
       static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
