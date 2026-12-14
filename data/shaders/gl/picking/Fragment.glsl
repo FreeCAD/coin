@@ -11,7 +11,7 @@ in vec4 v_color;
 in vec3 v_litColor;
 in vec2 v_texcoord;
 
-layout(location = 0) out uint outPickId;
+layout(location = 0) out uvec2 outPickHit;
 
 void main()
 {
@@ -19,5 +19,5 @@ void main()
   vec4 color = coin_surface_fragment_color(v_color, v_litColor, v_texcoord);
   if (!coin_material_alpha_test_pass(color.a, u_alphaTestFunction,
                                      u_alphaTestReference)) discard;
-  outPickId = u_pickId;
+  outPickHit = uvec2(u_pickId, floatBitsToUint(gl_FragCoord.z));
 }

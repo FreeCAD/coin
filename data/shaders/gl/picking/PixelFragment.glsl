@@ -13,7 +13,7 @@ uniform vec2 u_viewportOrigin;
 uniform uint u_pickId;
 
 in vec2 v_texcoord;
-layout(location = 0) out uint outPickId;
+layout(location = 0) out uvec2 outPickHit;
 
 #include "../pixel/Common.glsl"
 #include "../material/AlphaTest.glsl"
@@ -30,5 +30,5 @@ void main()
   vec4 texel = coin_pixel_fetch(u_texture, pixel);
   if (!coin_material_alpha_test_pass(texel.a, u_alphaTestFunction,
                                      u_alphaTestReference)) discard;
-  outPickId = u_pickId;
+  outPickHit = uvec2(u_pickId, floatBitsToUint(gl_FragCoord.z));
 }

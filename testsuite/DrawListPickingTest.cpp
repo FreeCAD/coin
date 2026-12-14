@@ -4,6 +4,7 @@
 #include <Inventor/SoDB.h>
 #include <Inventor/system/gl.h>
 
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <vector>
@@ -54,6 +55,112 @@ updatePickBuffer(SoGLRenderBackend & backend, const SoDrawList & drawlist,
 {
   const SoRenderPlan plan = makePlan(drawlist);
   return backend.updatePickBuffer(drawlist, plan, params);
+}
+
+bool
+checkAfterMainPicks(SoGLRenderBackend & backend, const SoRenderParams & params)
+{
+  const float fullWidth[] = {
+    -0.8f, -0.8f, 0.0f,  0.8f, -0.8f, 0.0f,  0.8f, 0.8f, 0.0f,
+    -0.8f, -0.8f, 0.0f,  0.8f,  0.8f, 0.0f, -0.8f, 0.8f, 0.0f,
+  };
+  const float leftSide[] = {
+    -0.8f, -0.8f, 0.0f, 0.0f, -0.8f, 0.0f,  0.0f, 0.8f, 0.0f,
+    -0.8f, -0.8f, 0.0f, 0.0f,  0.8f, 0.0f, -0.8f, 0.8f, 0.0f,
+  };
+  SoRenderCommand mainNear;
+  mainNear.objectId = 101;
+  mainNear.modelMatrix.setTranslate(SbVec3f(0.0f, 0.0f, -0.5f));
+  mainNear.geometry.topology = SO_TOPOLOGY_TRIANGLES;
+  mainNear.geometry.vertexCount = 6;
+  mainNear.geometry.positions = fullWidth;
+  mainNear.geometry.vertexStride = sizeof(float) * 3;
+  mainNear.material.shadingModel = SO_SHADING_UNLIT;
+  mainNear.state.depth.func = SO_DEPTH_LESS;
+  SoRenderCommand mainFar = mainNear;
+  mainFar.objectId = 102;
+  mainFar.modelMatrix.setTranslate(SbVec3f(0.0f, 0.0f, 0.25f));
+  SoRenderCommand overlay = mainNear;
+  overlay.objectId = 201;
+  overlay.stage = SoRenderStage::AfterMain;
+  overlay.modelMatrix.setTranslate(SbVec3f(0.0f, 0.0f, 0.5f));
+  overlay.geometry.positions = leftSide;
+
+  const auto matches = [](const SoPickResult & hit, uint32_t id,
+                          uint64_t objectId, float depth) {
+    return hit.id == id && hit.objectId == objectId &&
+      std::abs(hit.depth - depth) < 1.0e-6f;
+  };
+  const auto checkAsync = [&](int x, uint32_t id, uint64_t objectId, float depth) {
+    SoAsyncPickRequest request;
+    if (!backend.requestPickClosestAsync(x, 32, 0, request)) return false;
+    SoPickResult hit;
+    auto status = backend.pollPickClosestAsync(request, hit);
+    if (status == SoAsyncPickStatus::PENDING) {
+      glFinish();
+      status = backend.pollPickClosestAsync(request, hit);
+    }
+    SoPickResult sync;
+    return status == SoAsyncPickStatus::HIT &&
+      backend.pickClosest(x, 32, 0, sync) &&
+      matches(hit, id, objectId, depth) && matches(sync, id, objectId, depth) &&
+      hit.depth == sync.depth;
+  };
+
+  // The overlay covers only the left sample. With the clear enabled it
+  // wins there, while the right sample must retain its earlier ID and depth.
+  constexpr int right = 44;
+  constexpr int overlap = 20;
+  SoDrawList drawlist;
+  bool passed = true;
+  for (const bool clear : {false, true}) {
+    drawlist.clear();
+    drawlist.addCommand(mainNear);
+    drawlist.addCommand(mainFar);
+    if (clear) {
+      SoDepthClearEvent event;
+      event.stage = SoRenderStage::AfterMain;
+      event.sequence = 2;
+      drawlist.addDepthClearEvent(event);
+    }
+    drawlist.addCommand(overlay);
+    if (!updatePickBuffer(backend, drawlist, params)) {
+      std::cerr << "FAIL: after-main picking buffer update failed\n";
+      return false;
+    }
+    if (!checkAsync(right, 1, mainNear.objectId, 0.25f) ||
+        !checkAsync(overlap, clear ? 3 : 1, clear ? overlay.objectId : mainNear.objectId,
+                    clear ? 0.75f : 0.25f)) {
+      std::cerr << "FAIL: after-main async closest lost paired ID and depth (clear="
+                << clear << ")\n";
+      passed = false;
+    }
+    SoPickResultList region;
+    if (!backend.pickVisibleRegion(SbBox2s(16, 28, 48, 36), region) ||
+        region.hits.size() != (clear ? 2u : 1u) ||
+        !matches(region.hits[0], 1, mainNear.objectId, 0.25f) ||
+        (clear && !matches(region.hits[1], 3, overlay.objectId, 0.75f))) {
+      std::cerr << "FAIL: after-main visible region lost paired ID and depth (clear="
+                << clear << ")\n";
+      passed = false;
+    }
+    SoPickResultList stack;
+    if (!backend.pickDepthStack(overlap, 32, 0, 8, 32, stack) ||
+        stack.truncated || stack.hits.size() != 3 ||
+        !matches(stack.hits[clear ? 1 : 0], 1, mainNear.objectId, 0.25f) ||
+        !matches(stack.hits[clear ? 2 : 1], 2, mainFar.objectId, 0.625f) ||
+        !matches(stack.hits[clear ? 0 : 2], 3, overlay.objectId, 0.75f)) {
+      std::cerr << "FAIL: after-main depth stack returned incorrect order or depth (clear="
+                << clear << ")\n";
+      passed = false;
+    }
+    if (!checkAsync(right, 1, mainNear.objectId, 0.25f)) {
+      std::cerr << "FAIL: depth stack did not restore the after-main pick buffer (clear="
+                << clear << ")\n";
+      passed = false;
+    }
+  }
+  return passed;
 }
 
 std::vector<uint8_t>
@@ -293,6 +400,8 @@ runTest()
         }
       }
     }
+
+    if (!checkAfterMainPicks(backend, params)) result = 1;
 
     // All explicit operations preserve the caller's mutable GL state,
     // including front-face selection, separate framebuffer bindings,
