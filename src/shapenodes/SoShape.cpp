@@ -133,7 +133,9 @@ class SoVBO;
 #endif
 #include <Inventor/misc/SoGLDriverDatabase.h>
 #include <Inventor/misc/SoState.h>
+#include <Inventor/nodes/SoIndexedLineSet.h>
 #include <Inventor/nodes/SoLight.h>
+#include <Inventor/nodes/SoPointSet.h>
 #include <Inventor/nodes/SoVertexProperty.h>
 #include <Inventor/nodes/SoVertexShape.h>
 #include <Inventor/system/gl.h>
@@ -987,6 +989,18 @@ SoShape::IRRender(SoIRRenderAction * action)
     vertexProperty->doAction(action);
   }
 
+  // Match indexed-line and point GL traversal when no normal array is available.
+  // Scope the light model through command emission, including cache reuse.
+  const bool unlitPrimitives =
+    (this->isOfType(SoIndexedLineSet::getClassTypeId()) ||
+     this->isOfType(SoPointSet::getClassTypeId())) &&
+    SoLazyElement::getLightModel(state) != SoLazyElement::BASE_COLOR &&
+    SoNormalElement::getInstance(state)->getArrayPtr() == NULL;
+  if (unlitPrimitives) {
+    state->push();
+    SoLazyElement::setLightModel(state, SoLazyElement::BASE_COLOR);
+  }
+
   SoIRPrimitiveAssembler assembler(action, this);
   action->pushPrimitiveCollector(&assembler);
   const bool measure = action->isConstructionTimingEnabled() != FALSE;
@@ -1004,6 +1018,7 @@ SoShape::IRRender(SoIRRenderAction * action)
   action->popPrimitiveCollector(&assembler);
   assembler.finalize();
 
+  if (unlitPrimitives) state->pop();
   if (vertexProperty) state->pop();
 }
 
