@@ -375,6 +375,13 @@ if(COIN_BUILD_GL_TESTS_EFFECTIVE)
 		PROFILE core
 		PRIVATE_COIN_API
 		SOURCES DrawListPickingTest.cpp)
+	if(TARGET DrawListPickingTest)
+		add_test(NAME DrawListPickingEmptyBatch
+			COMMAND DrawListPickingTest --empty-instance-batch)
+		set_tests_properties(DrawListPickingEmptyBatch PROPERTIES
+			TIMEOUT 30 SKIP_RETURN_CODE ${COIN_TEST_SKIP_RETURN_CODE}
+			LABELS "gl-core;regression")
+	endif()
 	coin_add_gl_test(
 		NAME DrawListManagerTest
 		PROFILE core

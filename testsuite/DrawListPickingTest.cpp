@@ -5,6 +5,7 @@
 #include <Inventor/system/gl.h>
 
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <vector>
 
@@ -62,6 +63,66 @@ readPixels(const GLTestContext & context)
   return context.readPixels();
 }
 
+bool
+checkEmptyInstanceBatch(SoGLRenderBackend & backend)
+{
+  const float triangle[] = {
+    -0.8f, -0.8f, 0.0f, 0.8f, -0.8f, 0.0f, 0.0f, 0.8f, 0.0f
+  };
+  SoRenderCommand nearCommand;
+  nearCommand.objectId = 101;
+  nearCommand.geometry.topology = SO_TOPOLOGY_TRIANGLES;
+  nearCommand.geometry.positions = triangle;
+  nearCommand.geometry.vertexCount = 3;
+  nearCommand.geometry.vertexStride = 3 * sizeof(float);
+  nearCommand.material.shadingModel = SO_SHADING_UNLIT;
+  nearCommand.modelMatrix.setTranslate(SbVec3f(0.0f, 0.0f, -0.5f));
+  SoRenderElementRange face;
+  face.type = SO_PICK_FACE;
+  face.elementIndex = 7;
+  face.drawCount = 3;
+  nearCommand.pick.elementRanges.push_back(face);
+  SoRenderCommand farCommand = nearCommand;
+  farCommand.objectId = 102;
+  farCommand.modelMatrix.setTranslate(SbVec3f(0.0f, 0.0f, 0.25f));
+
+  // Both commands have complete per-primitive mappings. Zero-valued polygon
+  // offset changes batching eligibility without changing geometric depth.
+  for (const bool offset : {false, true}) {
+    nearCommand.state.raster.polygonOffsetFilled = offset;
+    farCommand.state.raster.polygonOffsetFilled = offset;
+    SoDrawList drawlist;
+    drawlist.addCommand(nearCommand);
+    drawlist.addCommand(farCommand);
+    if (!updatePickBuffer(backend, drawlist, renderParams())) return false;
+    SoPickResult closest;
+    if (!backend.pickClosest(32, 32, 0, closest) ||
+        closest.objectId != 101 || closest.type != SO_PICK_FACE ||
+        closest.elementIndex != 7) return false;
+
+    std::cout << "depth-stack begin: polygon-offset=" << offset << std::endl;
+    SoPickResultList stack;
+    if (!backend.pickDepthStack(32, 32, 0, 8, 32, stack) ||
+        stack.truncated || stack.hits.size() != 2 ||
+        stack.hits[0].objectId != 101 || stack.hits[1].objectId != 102 ||
+        stack.hits[0].type != SO_PICK_FACE || stack.hits[1].type != SO_PICK_FACE ||
+        stack.hits[0].elementIndex != 7 || stack.hits[1].elementIndex != 7 ||
+        stack.hits[0].depth != 0.25f || stack.hits[1].depth != 0.625f) return false;
+    const SoRenderBackendStatistics statistics = backend.getStatistics();
+    if (statistics.depthPick.drawCalls == 0 ||
+        (offset ? statistics.depthPick.instancedBatches != 0
+                : statistics.depthPick.instancedBatches == 0)) return false;
+    SoPickResultList miss;
+    if (backend.pickDepthStack(1, 1, 0, 8, 32, miss) ||
+        !miss.hits.empty() || miss.truncated) return false;
+    if (!backend.pickClosest(32, 32, 0, closest) ||
+        closest.objectId != 101) return false;
+    std::cout << "depth-stack complete: polygon-offset=" << offset
+              << "; ordered hits=2; miss=0; closest restored" << std::endl;
+  }
+  return true;
+}
+
 const uint8_t *
 pixelAt(const std::vector<uint8_t> & pixels, const int x, const int y)
 {
@@ -71,7 +132,7 @@ pixelAt(const std::vector<uint8_t> & pixels, const int x, const int y)
 } // namespace
 
 static int
-runTest()
+runTest(const bool emptyBatchOnly)
 {
   SoDB::init();
 
@@ -92,6 +153,13 @@ runTest()
     std::cerr << "FAIL: retained picking backend did not initialize on the "
               << "verified OpenGL 3.3/GLSL 330 context" << std::endl;
     return 1;
+  }
+
+  if (emptyBatchOnly) {
+    const bool passed = checkEmptyInstanceBatch(backend);
+    backend.shutdown();
+    if (!passed) std::cerr << "FAIL: empty-instance depth-stack regression" << std::endl;
+    return passed ? 0 : 1;
   }
 
   const float triangle[] = {
@@ -863,9 +931,11 @@ runTest()
 }
 
 int
-main()
+main(int argc, char ** argv)
 {
-  const int result = runTest();
+  const bool emptyBatchOnly = argc == 2 &&
+    std::strcmp(argv[1], "--empty-instance-batch") == 0;
+  const int result = runTest(emptyBatchOnly);
   SoDB::finish();
   return result;
 }
