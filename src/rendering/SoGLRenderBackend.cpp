@@ -4554,7 +4554,7 @@ SoGLRenderBackend::pickDepthStack(const int x, const int y, const int radius,
           instanceIds.push_back(static_cast<GLuint>(nextEntries.front() + 1));
         }
       }
-      if (instanceCommands.size() > 1 || primitiveMapped) {
+      if (!instanceCommands.empty() && (instanceCommands.size() > 1 || primitiveMapped)) {
         this->drawInstancedPickCommands(drawlist, instanceCommands,
                                         instanceIds, params,
                                         primitiveMapped);
